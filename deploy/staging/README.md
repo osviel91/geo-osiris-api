@@ -51,6 +51,12 @@ into images, and no infrastructure secret uses `NEXT_PUBLIC_*`.
 | `AEMET_API_KEY` | geo-api | optional; absent means sync records a failure |
 | `CORS_ORIGINS` | geo-api | keep empty |
 | `ADMIN_PROXY_SECRET` | admin-proxy, geo-admin | shared proof-of-proxy secret; required |
+| `GEO_ADMIN_PUBLIC_URL` | admin-proxy | canonical external admin origin, including scheme and optional port; no trailing slash |
+| `GEO_ADMIN_PUBLIC_HOST` | admin-proxy | public authority (`host[:port]`) used in trusted forwarded headers |
+| `AUTHELIA_PUBLIC_URL` | admin-proxy, geo-admin | canonical Authelia portal origin, including scheme and optional port; no trailing slash |
+| `AUTHELIA_PUBLIC_HOST` | admin-proxy | public Authelia authority (`host[:port]`) |
+| `GEO_ADMIN_HOSTNAME` | admin-proxy | admin TLS vhost name (certificate must cover it) |
+| `AUTHELIA_HOSTNAME` | admin-proxy | Authelia TLS vhost name (certificate must cover it) |
 | `AUTHELIA_SESSION_SECRET` | authelia | random 32-byte hex; required |
 | `AUTHELIA_STORAGE_ENCRYPTION_KEY` | authelia | random 32-byte hex; required |
 | `AUTHELIA_JWT_SECRET` | authelia | random 32-byte hex; required |
