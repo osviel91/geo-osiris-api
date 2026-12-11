@@ -4,7 +4,7 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -28,6 +28,7 @@ from app.admin import (
     list_admin_sources,
 )
 from app.agent_sources import preflight
+from app.bbox_timing import FEATURES_PATH, TimedAPI
 from app.database import get_session, is_ready
 from app.imports import (
     cancel_import,
@@ -185,7 +186,7 @@ origins = [
     if origin.strip()
 ]
 
-app = FastAPI(title="OSIRIS Geo API", version="0.2.0")
+app = TimedAPI(title="OSIRIS Geo API", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -228,8 +229,9 @@ def public_layer(
         raise HTTPException(status_code=503, detail="Database unavailable") from error
 
 
-@app.get("/api/v1/layers/{slug}/features", response_model=GeoJSONFeatureCollectionPage)
+@app.get(FEATURES_PATH, response_model=GeoJSONFeatureCollectionPage)
 def public_layer_features(
+    request: Request,
     slug: str,
     limit: int = DEFAULT_LIMIT,
     cursor: str | None = None,
@@ -240,7 +242,15 @@ def public_layer_features(
     session: Session = Depends(get_session),
 ) -> GeoJSONFeatureCollectionPage:
     return get_layer_features_page(
-        session, slug, limit, cursor, bbox, updated_since, precision, simplify
+        session,
+        slug,
+        limit,
+        cursor,
+        bbox,
+        updated_since,
+        precision,
+        simplify,
+        timing=request.scope.get("bbox_timing"),
     )
 
 

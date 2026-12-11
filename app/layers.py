@@ -2,12 +2,14 @@ import json
 import math
 import uuid
 from datetime import datetime
+from time import perf_counter
 from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.bbox_timing import BBoxTiming
 from app.models import Feature, Layer
 from app.pagination import clamp_limit, decode_cursor, encode_cursor
 from app.schemas import (
@@ -95,10 +97,22 @@ def get_layer_features_page(
     updated_since: datetime | None,
     precision: int = DEFAULT_PRECISION,
     simplify: float = 0.0,
+    *,
+    timing: BBoxTiming | None = None,
 ) -> GeoJSONFeatureCollectionPage:
-    layer = session.scalar(
-        select(Layer).where(Layer.slug == slug, Layer.enabled.is_(True))
-    )
+    # DB + PostGIS ST_AsGeoJSON + driver/result fetch; not pure database CPU.
+    if timing is not None:
+        started = perf_counter()
+        try:
+            layer = session.scalar(
+                select(Layer).where(Layer.slug == slug, Layer.enabled.is_(True))
+            )
+        finally:
+            timing.db_fetch_ms = (perf_counter() - started) * 1000
+    else:
+        layer = session.scalar(
+            select(Layer).where(Layer.slug == slug, Layer.enabled.is_(True))
+        )
     if layer is None:
         raise HTTPException(status_code=404, detail="Layer not found")
 
@@ -110,6 +124,11 @@ def get_layer_features_page(
         )
 
     limit = clamp_limit(limit)
+    if timing is not None:
+        timing.slug = layer.slug
+        timing.limit = limit
+        timing.precision = precision
+        timing.simplify = simplify
     after = decode_cursor(cursor, {"id"})["id"] if cursor else None
     # Presentation-only: the stored Feature.geometry is never modified. The
     # spatial filter below still runs against the authoritative column.
@@ -141,15 +160,35 @@ def get_layer_features_page(
         statement = statement.where(Feature.updated_at >= updated_since)
     statement = statement.order_by(Feature.id).limit(limit + 1)
 
-    rows = list(session.execute(statement).mappings())
+    if timing is not None:
+        started = perf_counter()
+        try:
+            rows = list(session.execute(statement).mappings())
+        finally:
+            timing.db_fetch_ms += (perf_counter() - started) * 1000
+    else:
+        rows = list(session.execute(statement).mappings())
     next_cursor = None
     if len(rows) > limit:
         rows = rows[:limit]
         next_cursor = encode_cursor({"id": str(rows[-1]["id"])})
-    return GeoJSONFeatureCollectionPage(
-        features=[serialize_feature(layer, row) for row in rows],
-        next_cursor=next_cursor,
-    )
+    if timing is not None:
+        started = perf_counter()
+        try:
+            page = GeoJSONFeatureCollectionPage(
+                features=[serialize_feature(layer, row) for row in rows],
+                next_cursor=next_cursor,
+            )
+        finally:
+            timing.feature_assembly_ms = (perf_counter() - started) * 1000
+    else:
+        page = GeoJSONFeatureCollectionPage(
+            features=[serialize_feature(layer, row) for row in rows],
+            next_cursor=next_cursor,
+        )
+    if timing is not None:
+        timing.feature_count = len(page.features)
+    return page
 
 
 def _feature_uuid(value: Any) -> uuid.UUID:
