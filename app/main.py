@@ -13,6 +13,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 import app.aemet  # noqa: F401
 import app.geojson_source  # noqa: F401
+from app.access_log import install_access_log_query_redaction
 from app.admin import (
     get_admin_approval,
     get_admin_feature,
@@ -120,6 +121,7 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
+install_access_log_query_redaction()
 logger = logging.getLogger(__name__)
 
 TEST_LAYER = CompatibilityLayer(
