@@ -405,3 +405,30 @@ class AdminSourceRead(BaseModel):
     last_success_at: datetime | None
     last_error: str | None
     agent_managed: bool = False
+
+
+class McpCredentialCreate(BaseModel):
+    name: str = Field(max_length=100)
+    mode: Literal["read", "staging"]
+
+
+class McpCredentialRead(BaseModel):
+    id: str
+    client_id: str
+    name: str
+    mode: Literal["read", "staging"]
+    created_at: datetime
+    created_by: str
+    revoked_at: datetime | None
+    revoked_by: str | None
+
+
+class McpAuthVerifyRequest(BaseModel):
+    token_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class McpAuthVerifyResponse(BaseModel):
+    active: bool
+    client_id: str | None = None
+    mode: Literal["read", "staging"] | None = None
+    scopes: list[str] = Field(default_factory=list)
