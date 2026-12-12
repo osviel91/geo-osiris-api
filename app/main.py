@@ -5,11 +5,13 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import Depends, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.responses import JSONResponse
 
 import app.aemet  # noqa: F401
 import app.geojson_source  # noqa: F401
@@ -66,6 +68,12 @@ from app.managed import (
     patch_feature,
     update_layer,
 )
+from app.mcp_credentials import (
+    create_credentials,
+    list_credentials,
+    revoke_credentials,
+    verify_token,
+)
 from app.models import ExternalSource, Layer
 from app.pagination import DEFAULT_LIMIT
 from app.schemas import (
@@ -100,6 +108,10 @@ from app.schemas import (
     LayerCreate,
     LayerSummary,
     LayerUpdate,
+    McpAuthVerifyRequest,
+    McpAuthVerifyResponse,
+    McpCredentialCreate,
+    McpCredentialRead,
     Page,
     PointGeometry,
     StaticFeature,
@@ -658,6 +670,62 @@ def admin_get_source(
     source_id: uuid.UUID, session: Session = Depends(get_session)
 ) -> AdminSourceRead:
     return get_admin_source(session, source_id)
+
+
+@app.get(
+    "/api/v1/admin/mcp-credentials",
+    response_model=Page[McpCredentialRead],
+    dependencies=[Depends(require_scope(ADMIN))],
+)
+def admin_list_mcp_credentials(
+    session: Session = Depends(get_session),
+) -> Page[McpCredentialRead]:
+    return Page[McpCredentialRead](items=list_credentials(session), next_cursor=None)
+
+
+@app.post(
+    "/api/v1/admin/mcp-credentials",
+    dependencies=[Depends(require_scope(ADMIN))],
+)
+def admin_create_mcp_credential(
+    payload: McpCredentialCreate,
+    actor: str = Depends(require_approver(ADMIN)),
+    session: Session = Depends(get_session),
+) -> JSONResponse:
+    credential, token = create_credentials(session, payload, actor)
+    body = jsonable_encoder(credential.model_dump())
+    body["token"] = token
+    return JSONResponse(
+        content=body,
+        status_code=201,
+        media_type="application/json",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post(
+    "/api/v1/admin/mcp-credentials/{credential_id}/revoke",
+    response_model=McpCredentialRead,
+    dependencies=[Depends(require_scope(ADMIN))],
+)
+def admin_revoke_mcp_credential(
+    credential_id: uuid.UUID,
+    actor: str = Depends(require_approver(ADMIN)),
+    session: Session = Depends(get_session),
+) -> McpCredentialRead:
+    return revoke_credentials(session, credential_id, actor)
+
+
+@app.post(
+    "/api/v1/mcp-auth/verify",
+    response_model=McpAuthVerifyResponse,
+    dependencies=[Depends(require_scope(READ))],
+)
+def mcp_auth_verify(
+    payload: McpAuthVerifyRequest,
+    session: Session = Depends(get_session),
+) -> McpAuthVerifyResponse:
+    return verify_token(session, payload.token_hash)
 
 
 def _agent_validation(proposal: AgentSourceProposal) -> AgentSourceValidation:
