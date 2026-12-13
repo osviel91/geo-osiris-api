@@ -57,7 +57,7 @@ services:
       # Server-side only, used exclusively by the approval decision path.
       GEO_APPROVE_TOKEN: ${GEO_APPROVE_TOKEN:?GEO_APPROVE_TOKEN is required}
       ADMIN_PROXY_SECRET: ${ADMIN_PROXY_SECRET:?ADMIN_PROXY_SECRET is required}
-      AUTHELIA_PORTAL_URL: https://auth.osiris.home.arpa/
+      AUTHELIA_PORTAL_URL: ${AUTHELIA_PUBLIC_URL:?AUTHELIA_PUBLIC_URL is required}/
     depends_on:
       - geo-api
     networks:
@@ -85,6 +85,13 @@ services:
     restart: unless-stopped
     environment:
       ADMIN_PROXY_SECRET: ${ADMIN_PROXY_SECRET:?ADMIN_PROXY_SECRET is required}
+      # Full public origins (no trailing slash); include non-standard external ports.
+      GEO_ADMIN_PUBLIC_URL: ${GEO_ADMIN_PUBLIC_URL:?GEO_ADMIN_PUBLIC_URL is required}
+      GEO_ADMIN_PUBLIC_HOST: ${GEO_ADMIN_PUBLIC_HOST:?GEO_ADMIN_PUBLIC_HOST is required}
+      AUTHELIA_PUBLIC_URL: ${AUTHELIA_PUBLIC_URL:?AUTHELIA_PUBLIC_URL is required}
+      AUTHELIA_PUBLIC_HOST: ${AUTHELIA_PUBLIC_HOST:?AUTHELIA_PUBLIC_HOST is required}
+      GEO_ADMIN_HOSTNAME: ${GEO_ADMIN_HOSTNAME:?GEO_ADMIN_HOSTNAME is required}
+      AUTHELIA_HOSTNAME: ${AUTHELIA_HOSTNAME:?AUTHELIA_HOSTNAME is required}
     volumes:
       - ./proxy/geo-admin.conf.template:/etc/nginx/templates/geo-admin.conf.template:ro
       - ./certs:/etc/nginx/certs:ro

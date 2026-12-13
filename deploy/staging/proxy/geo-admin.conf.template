@@ -1,15 +1,14 @@
 # Rendered by the official nginx image entrypoint (envsubst) into
-# /etc/nginx/conf.d/geo-admin.conf. ${ADMIN_PROXY_SECRET} is substituted from
-# the container environment; introduce no other ${...} tokens here.
+# /etc/nginx/conf.d/geo-admin.conf. Compose supplies the ${...} configuration
+# variables below; preserve Nginx runtime variables such as $host and $uri.
 #
-# Two TLS vhosts share one certificate:
-#   auth.osiris.home.arpa      -> Authelia portal (no forward-auth)
-#   geo-admin.osiris.home.arpa -> Authelia forward-auth, then Geo Admin
+# Two TLS vhosts share one certificate; hostnames and public origins come from
+# the Portainer stack environment (the origins may include a non-standard port).
 
 server {
     listen 443 ssl;
     http2 on;
-    server_name auth.osiris.home.arpa;
+    server_name ${AUTHELIA_HOSTNAME};
 
     ssl_certificate     /etc/nginx/certs/osiris.home.arpa.pem;
     ssl_certificate_key /etc/nginx/certs/osiris.home.arpa-key.pem;
@@ -17,9 +16,9 @@ server {
     location / {
         proxy_pass http://authelia:9091;
         proxy_set_header Host $host;
-        proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Original-URL ${AUTHELIA_PUBLIC_URL}$request_uri;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host ${AUTHELIA_PUBLIC_HOST};
         proxy_set_header X-Forwarded-For $remote_addr;
     }
 }
@@ -27,7 +26,7 @@ server {
 server {
     listen 443 ssl;
     http2 on;
-    server_name geo-admin.osiris.home.arpa;
+    server_name ${GEO_ADMIN_HOSTNAME};
 
     ssl_certificate     /etc/nginx/certs/osiris.home.arpa.pem;
     ssl_certificate_key /etc/nginx/certs/osiris.home.arpa-key.pem;
@@ -39,10 +38,10 @@ server {
         proxy_set_header Content-Length "";
         proxy_set_header Connection "";
         proxy_set_header X-Original-Method $request_method;
-        proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
+        proxy_set_header X-Original-URL ${GEO_ADMIN_PUBLIC_URL}$request_uri;
         proxy_set_header X-Forwarded-Method $request_method;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host ${GEO_ADMIN_PUBLIC_HOST};
         proxy_set_header X-Forwarded-URI $request_uri;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header Cookie $http_cookie;
@@ -54,10 +53,10 @@ server {
         auth_request_set $authz_groups $upstream_http_remote_groups;
         auth_request_set $authz_name $upstream_http_remote_name;
         auth_request_set $authz_email $upstream_http_remote_email;
-        auth_request_set $target_url $scheme://$http_host$request_uri;
-
-        # Send unauthenticated browsers to the Authelia portal and back.
-        error_page 401 =302 https://auth.osiris.home.arpa/?rd=$target_url;
+        # Public origins are explicit because an upstream proxy or router may
+        # drop the external :port from Host/X-Forwarded-Host. Preserve the full
+        # original request URI for the post-authentication redirect.
+        error_page 401 =302 ${AUTHELIA_PUBLIC_URL}/?rd=${GEO_ADMIN_PUBLIC_URL}$request_uri;
 
         # Drop client-supplied trust headers, then inject the identity Authelia
         # proved for this request. Geo Admin trusts Remote-* only when
@@ -73,8 +72,8 @@ server {
         proxy_set_header X-Proxy-Secret ${ADMIN_PROXY_SECRET};
 
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host ${GEO_ADMIN_PUBLIC_HOST};
         proxy_set_header X-Forwarded-For $remote_addr;
 
         proxy_pass http://geo-admin:3000;
