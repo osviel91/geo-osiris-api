@@ -32,6 +32,13 @@ from app.admin import (
 )
 from app.agent_sources import preflight
 from app.bbox_timing import FEATURES_PATH, TimedAPI
+from app.batch import (
+    create_batch_request,
+    decide_batch,
+    execute_batch,
+    get_batch,
+    list_batches,
+)
 from app.database import get_session, is_ready
 from app.imports import (
     cancel_import,
@@ -89,6 +96,8 @@ from app.schemas import (
     AgentSourceSync,
     AgentSourceValidation,
     ApprovalDecision,
+    BatchApprovalDecision,
+    BatchRequest,
     CascadeLayerDelete,
     CompatibilityLayer,
     CompatibilityLayersResponse,
@@ -99,6 +108,7 @@ from app.schemas import (
     FeatureWrite,
     GeoJSONFeatureCollection,
     GeoJSONFeatureCollectionPage,
+    ImportApprovalBatchRead,
     ImportApprovalRead,
     ImportApprovalSummary,
     ImportCommit,
@@ -645,6 +655,74 @@ def admin_get_approval(
     approval_id: uuid.UUID, session: Session = Depends(get_session)
 ) -> ImportApprovalSummary:
     return get_admin_approval(session, approval_id)
+
+
+@app.post(
+    "/api/v1/admin/import-batches/approval-request",
+    response_model=ImportApprovalBatchRead,
+    dependencies=[Depends(require_scope(STAGE))],
+)
+def admin_create_batch_request(
+    payload: BatchRequest,
+    actor: str = Depends(require_actor(STAGE)),
+    session: Session = Depends(get_session),
+) -> ImportApprovalBatchRead:
+    batch = create_batch_request(session, payload, actor)
+    return batch
+
+
+@app.post(
+    "/api/v1/admin/import-batches/{batch_id}/approval",
+    response_model=ImportApprovalBatchRead,
+    dependencies=[Depends(require_approver())],
+)
+def admin_decide_batch(
+    batch_id: uuid.UUID,
+    payload: BatchApprovalDecision,
+    approver: str = Depends(require_approver()),
+    session: Session = Depends(get_session),
+) -> ImportApprovalBatchRead:
+    return decide_batch(session, batch_id, payload, approver)
+
+
+@app.get(
+    "/api/v1/admin/approval-batches",
+    response_model=Page[ImportApprovalBatchRead],
+    dependencies=[Depends(require_scope(READ))],
+)
+def admin_list_batch_approvals(
+    limit: int = DEFAULT_LIMIT,
+    cursor: str | None = None,
+    state: str | None = None,
+    session: Session = Depends(get_session),
+) -> Page[ImportApprovalBatchRead]:
+    items, next_cursor = list_batches(session, state, limit, cursor)
+    return Page[ImportApprovalBatchRead](items=items, next_cursor=next_cursor)
+
+
+@app.get(
+    "/api/v1/admin/approval-batches/{batch_id}",
+    response_model=ImportApprovalBatchRead,
+    dependencies=[Depends(require_scope(READ))],
+)
+def admin_get_batch_approval(
+    batch_id: uuid.UUID, session: Session = Depends(get_session)
+) -> ImportApprovalBatchRead:
+    return get_batch(session, batch_id)
+
+
+@app.post(
+    "/api/v1/admin/import-batches/{batch_id}/commit",
+    response_model=list[AdminImportRead],
+    dependencies=[Depends(require_scope(PUBLISH))],
+)
+def admin_commit_batch(
+    batch_id: uuid.UUID,
+    actor: str = Depends(require_actor(PUBLISH)),
+    session: Session = Depends(get_session),
+) -> list[AdminImportRead]:
+    members = execute_batch(session, batch_id, actor)
+    return [get_admin_import(session, job.id) for job in members]
 
 
 @app.get(

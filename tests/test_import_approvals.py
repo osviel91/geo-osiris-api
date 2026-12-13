@@ -10,7 +10,13 @@ from sqlalchemy.orm import Session
 
 from app.database import engine
 from app.main import app
-from app.models import Feature, FeatureProvenance, ImportApproval
+from app.models import (
+    Feature,
+    FeatureProvenance,
+    ImportApproval,
+    ImportJob,
+    ImportRow,
+)
 
 pytestmark = pytest.mark.skipif(
     "TEST_DATABASE_URL" not in os.environ,
@@ -37,13 +43,14 @@ def empty_database(monkeypatch):
     with engine.begin() as connection:
         connection.execute(
             text(
-                "TRUNCATE import_approvals, import_rows, imports, external_sources, "
+                "TRUNCATE import_approvals, import_approval_batch_items, "
+                "import_approval_batches, import_rows, imports, external_sources, "
                 "feature_provenance, features, layers CASCADE"
             )
         )
 
 
-def create_layer(slug: str, **metadata) -> dict:
+def create_layer(slug: str, *, enabled: bool = True, **metadata) -> dict:
     response = client.post(
         "/api/v1/admin/layers",
         headers=STAGE,
@@ -53,6 +60,7 @@ def create_layer(slug: str, **metadata) -> dict:
             "category": "TEST",
             "mode": "managed",
             "geometry_types": ["Point"],
+            "enabled": enabled,
             "metadata_": metadata,
         },
     )
@@ -353,3 +361,193 @@ def test_list_and_get_approvals() -> None:
         ).status_code
         == 401
     )
+
+
+def _batch_request(import_ids: list[str], status: str = "draft"):
+    return client.post(
+        "/api/v1/admin/import-batches/approval-request",
+        headers=STAGE,
+        json={"import_ids": import_ids, "status": status},
+    )
+
+
+def _batch_approval(batch_id: str, decision: str = "approve", headers=APPROVE):
+    return client.post(
+        f"/api/v1/admin/import-batches/{batch_id}/approval",
+        headers=headers,
+        json={"decision": decision},
+    )
+
+
+def test_batch_rejects_duplicate_and_overlapping_approvals() -> None:
+    layer = create_layer("batch-overlap")
+    staged = stage(layer["id"], "longitude,latitude\n-3.7,40.4\n")
+    duplicate = _batch_request([staged["id"], staged["id"]])
+    assert duplicate.status_code == 422
+
+    request(staged["id"])
+    assert _batch_request([staged["id"]]).status_code == 409
+
+    rejected = approve(staged["id"], "reject")
+    assert rejected["state"] == "rejected"
+    batch_response = _batch_request([staged["id"]])
+    assert batch_response.status_code == 200, batch_response.text
+    batch = batch_response.json()
+    assert _batch_approval(batch["id"], headers=STAGE).status_code == 403
+    assert (
+        client.post(
+            f"/api/v1/admin/imports/{staged['id']}/approval-request",
+            headers=STAGE,
+            json={"status": "draft"},
+        ).status_code
+        == 409
+    )
+
+
+def test_batch_approval_executes_all_members_once() -> None:
+    layer = create_layer("batch-execution", enabled=False)
+    first = stage(layer["id"], "longitude,latitude\n-3.7,40.4\n")
+    second = stage(layer["id"], "longitude,latitude\n-3.8,40.5\n")
+    created = _batch_request([second["id"], first["id"]])
+    assert created.status_code == 200, created.text
+    batch = created.json()
+    assert len(batch["fingerprint"]) == 64
+    assert [item["import_id"] for item in batch["items"]] == sorted(
+        [first["id"], second["id"]]
+    )
+    assert batch["items"][0]["layer_slug"] == "batch-execution"
+    assert batch["items"][0]["row_count"] == 1
+    assert batch["items"][0]["valid_count"] == 1
+    assert _batch_approval(batch["id"]).json()["state"] == "approved"
+
+    committed = client.post(
+        f"/api/v1/admin/import-batches/{batch['id']}/commit", headers=PUBLISH
+    )
+    assert committed.status_code == 200, committed.text
+    assert {item["id"] for item in committed.json()} == {first["id"], second["id"]}
+    assert all(item["status"] == "committed" for item in committed.json())
+    assert (
+        client.post(
+            f"/api/v1/admin/import-batches/{batch['id']}/commit", headers=PUBLISH
+        ).status_code
+        == 409
+    )
+
+    detail = client.get(f"/api/v1/admin/approval-batches/{batch['id']}", headers=STAGE)
+    assert detail.status_code == 200
+    assert detail.json()["state"] == "executed"
+    layer_detail = client.get(f"/api/v1/admin/layers/{layer['id']}", headers=STAGE)
+    assert layer_detail.status_code == 200
+    assert layer_detail.json()["enabled"] is False
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Feature)) == 2
+        assert session.scalar(select(func.count()).select_from(ImportApproval)) == 0
+        assert all(
+            feature.status == "draft"
+            for feature in session.scalars(select(Feature)).all()
+        )
+
+
+def test_batch_stale_member_blocks_every_write() -> None:
+    layer = create_layer("batch-stale")
+    first = stage(layer["id"], "longitude,latitude\n-3.7,40.4\n")
+    second = stage(layer["id"], "longitude,latitude\n-3.8,40.5\n")
+    batch = _batch_request([first["id"], second["id"]]).json()
+    assert _batch_approval(batch["id"]).status_code == 200
+
+    with Session(engine) as session:
+        row = session.scalar(
+            select(ImportRow).where(ImportRow.import_id == first["id"])
+        )
+        assert row is not None
+        row.properties = {"changed_after_approval": True}
+        session.commit()
+
+    response = client.post(
+        f"/api/v1/admin/import-batches/{batch['id']}/commit", headers=PUBLISH
+    )
+    assert response.status_code == 409
+    detail = client.get(f"/api/v1/admin/approval-batches/{batch['id']}", headers=STAGE)
+    assert detail.json()["state"] == "stale"
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Feature)) == 0
+        assert all(
+            job.status == "validated"
+            for job in session.scalars(select(ImportJob)).all()
+        )
+
+
+def test_resolving_batch_member_marks_batch_stale_immediately() -> None:
+    layer = create_layer(
+        "batch-resolution", duplicate_detection={"identity_properties": ["callsign"]}
+    )
+    client.post(
+        f"/api/v1/admin/layers/{layer['id']}/features",
+        headers=STAGE,
+        json={
+            "geometry": {"type": "Point", "coordinates": [-3.7, 40.4]},
+            "properties": {"callsign": "DUP"},
+        },
+    )
+    staged = stage(layer["id"], "longitude,latitude,callsign\n-3.7,40.4,DUP\n")
+    resolution_url = f"/api/v1/admin/imports/{staged['id']}/rows/1/resolution"
+    assert (
+        client.post(
+            resolution_url, headers=STAGE, json={"resolution": "skip"}
+        ).status_code
+        == 200
+    )
+    batch = _batch_request([staged["id"]]).json()
+    assert _batch_approval(batch["id"]).status_code == 200
+
+    changed = client.post(
+        resolution_url, headers=STAGE, json={"resolution": "import_anyway"}
+    )
+    assert changed.status_code == 200
+    detail = client.get(f"/api/v1/admin/approval-batches/{batch['id']}", headers=STAGE)
+    assert detail.json()["state"] == "stale"
+    assert (
+        client.post(
+            f"/api/v1/admin/import-batches/{batch['id']}/commit", headers=PUBLISH
+        ).status_code
+        == 409
+    )
+
+
+def test_cancelling_batch_member_marks_batch_stale() -> None:
+    layer = create_layer("batch-cancel")
+    staged = stage(layer["id"], "longitude,latitude\n-3.7,40.4\n")
+    batch = _batch_request([staged["id"]]).json()
+    cancelled = client.delete(f"/api/v1/admin/imports/{staged['id']}", headers=ADMIN)
+    assert cancelled.status_code == 200, cancelled.text
+    detail = client.get(f"/api/v1/admin/approval-batches/{batch['id']}", headers=STAGE)
+    assert detail.json()["state"] == "stale"
+
+
+def test_batch_listing_uses_stable_composite_cursor() -> None:
+    layer = create_layer("batch-pagination")
+    ids = [
+        stage(layer["id"], f"longitude,latitude\n-{3.7 + index / 10},40.4\n")["id"]
+        for index in range(3)
+    ]
+    for import_id in ids:
+        response = _batch_request([import_id])
+        assert response.status_code == 200, response.text
+
+    seen = []
+    cursor = None
+    while True:
+        params = {"limit": 1}
+        if cursor:
+            params["cursor"] = cursor
+        page = client.get(
+            "/api/v1/admin/approval-batches", headers=STAGE, params=params
+        )
+        assert page.status_code == 200, page.text
+        body = page.json()
+        seen.extend(item["id"] for item in body["items"])
+        cursor = body["next_cursor"]
+        if cursor is None:
+            break
+    assert len(seen) == 3
+    assert len(set(seen)) == 3

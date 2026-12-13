@@ -22,6 +22,8 @@ from app.models import (
     Feature,
     FeatureProvenance,
     ImportApproval,
+    ImportApprovalBatch,
+    ImportApprovalBatchItem,
     ImportJob,
     ImportRow,
     Layer,
@@ -72,6 +74,7 @@ def stage_import(session: Session, payload: ImportCreate) -> ImportSummary:
         job.invalid_count += row.validation_error is not None
         job.candidate_count += bool(row.candidate_feature_ids)
     job.row_count = len(job.rows)
+    job.manifest_fingerprint = manifest_fingerprint(job)
     session.commit()
     session.refresh(job)
     return _summary(job)
@@ -111,6 +114,12 @@ def execute_approved_import(
 
 
 def _commit_job(session: Session, job: ImportJob, payload: ImportCommit) -> None:
+    _require_commit_ready(session, job)
+    committed = _committed_rows(job)
+    _write_import_features(session, job, payload, committed)
+
+
+def _require_commit_ready(session: Session, job: ImportJob) -> None:
     if job.status != "validated":
         raise HTTPException(status_code=409, detail="Import is no longer pending")
     if job.invalid_count:
@@ -125,11 +134,19 @@ def _commit_job(session: Session, job: ImportJob, payload: ImportCommit) -> None
             status_code=409,
             detail="Resolve duplicate candidates before committing",
         )
-    committed = [
+
+
+def _committed_rows(job: ImportJob) -> list[ImportRow]:
+    return [
         row
         for row in job.rows
         if row.validation_error is None and row.resolution != "skip"
     ]
+
+
+def _write_import_features(
+    session: Session, job: ImportJob, payload: ImportCommit, committed: list[ImportRow]
+) -> None:
     for row in committed:
         feature = Feature(
             layer_id=job.layer_id,
@@ -210,6 +227,11 @@ def create_approval_request(
     if _active_approval(session, import_id, lock=True) is not None:
         raise HTTPException(
             status_code=409, detail="Import already has an active approval"
+        )
+    _expire_active_batch(session, import_id)
+    if _active_batch(session, import_id, lock=True) is not None:
+        raise HTTPException(
+            status_code=409, detail="Import is already in an active batch"
         )
     snapshot = _snapshot(job, payload.status)
     approval = ImportApproval(
@@ -754,6 +776,30 @@ def _fingerprint(snapshot: dict[str, Any]) -> str:
     return _digest(snapshot)
 
 
+def manifest_fingerprint(job: ImportJob) -> str:
+    """Hash the import's declared metadata (filename, source, mapping, counts).
+
+    Distinct from ``_fingerprint`` (which hashes row content): a changed
+    manifest means the import was re-staged or its source configuration
+    changed after the fingerprint was captured. The DB-assigned ``id`` is
+    intentionally excluded so the hash is stable regardless of when it is
+    computed (the id is only assigned on flush).
+    """
+    manifest = {
+        "filename": job.filename,
+        "format": job.format,
+        "source_name": job.source_name,
+        "source_url": job.source_url,
+        "csv_mapping": job.csv_mapping,
+        "csv_headers": job.csv_headers,
+        "mapping_version": job.mapping_version,
+        "row_count": job.row_count,
+        "invalid_count": job.invalid_count,
+        "candidate_count": job.candidate_count,
+    }
+    return _digest(manifest)
+
+
 def _approval_ttl_minutes() -> int:
     try:
         return max(1, int(os.getenv("APPROVAL_TTL_MINUTES", "60")))
@@ -779,6 +825,31 @@ def _expire_active_approval(session: Session, import_id: uuid.UUID) -> None:
         approval.state = "expired"
 
 
+def _active_batch(
+    session: Session, import_id: uuid.UUID, lock: bool = False
+) -> ImportApprovalBatch | None:
+    statement = (
+        select(ImportApprovalBatch)
+        .join(
+            ImportApprovalBatchItem,
+            ImportApprovalBatchItem.batch_id == ImportApprovalBatch.id,
+        )
+        .where(
+            ImportApprovalBatchItem.import_id == import_id,
+            ImportApprovalBatch.state.in_(("pending", "approved")),
+        )
+    )
+    if lock:
+        statement = statement.with_for_update()
+    return session.scalar(statement)
+
+
+def _expire_active_batch(session: Session, import_id: uuid.UUID) -> None:
+    batch = _active_batch(session, import_id, lock=True)
+    if batch is not None and batch.expires_at <= datetime.now(UTC):
+        batch.state = "expired"
+
+
 def _expire_or_raise(session: Session, approval: ImportApproval) -> None:
     if approval.expires_at <= datetime.now(UTC):
         approval.state = "expired"
@@ -790,6 +861,9 @@ def _stale_active_approval(session: Session, import_id: uuid.UUID) -> None:
     approval = _active_approval(session, import_id, lock=True)
     if approval is not None:
         approval.state = "stale"
+    batch = _active_batch(session, import_id, lock=True)
+    if batch is not None:
+        batch.state = "stale"
 
 
 def _require_approved(session: Session, approval: ImportApproval) -> None:

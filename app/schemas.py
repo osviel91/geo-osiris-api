@@ -155,6 +155,50 @@ class ApprovalDecision(BaseModel):
     reason: str | None = Field(default=None, max_length=1_000)
 
 
+class BatchApprovalDecision(BaseModel):
+    decision: Literal["approve", "reject"]
+    reason: str | None = Field(default=None, max_length=1_000)
+
+
+class BatchRequest(BaseModel):
+    import_ids: list[UUID] = Field(min_length=1, max_length=20)
+    status: Literal["draft", "published"]
+
+
+class ImportApprovalBatchItemRead(BaseModel):
+    import_id: str
+    fingerprint: str
+    manifest_fingerprint: str
+    layer_id: str
+    layer_slug: str
+    layer_name: str
+    filename: str
+    format: str
+    row_count: int
+    valid_count: int
+    invalid_count: int
+    candidate_count: int
+    resolved_candidate_count: int
+    unresolved_candidate_count: int
+
+
+class ImportApprovalBatchRead(BaseModel):
+    id: str
+    fingerprint: str
+    requested_status: str
+    requester: str
+    requested_at: datetime
+    state: str
+    approver: str | None
+    approved_at: datetime | None
+    rejection_reason: str | None
+    expires_at: datetime
+    executor: str | None
+    executed_at: datetime | None
+    failure_reason: str | None
+    items: list[ImportApprovalBatchItemRead] = Field(default_factory=list)
+
+
 class ImportApprovalRead(BaseModel):
     id: str
     import_id: str
