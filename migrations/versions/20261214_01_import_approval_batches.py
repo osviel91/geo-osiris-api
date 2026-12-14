@@ -1,8 +1,8 @@
 """Add batch-level approval and execution for multiple imports.
 
-Revision ID: 20260922_01
-Revises: 20260921_01
-Create Date: 2026-09-22 00:00:00
+Revision ID: 20261214_01
+Revises: 20261212_01
+Create Date: 2026-12-14 00:00:00
 """
 
 from typing import Sequence
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "20260922_01"
-down_revision: str | None = "20260921_01"
+revision: str = "20261214_01"
+down_revision: str | None = "20261212_01"
 branch_labels: Sequence[str] | None = None
 depends_on: Sequence[str] | None = None
 
