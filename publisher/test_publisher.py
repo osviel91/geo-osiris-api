@@ -152,6 +152,34 @@ def test_main_success(monkeypatch, capsys, stub):
     assert json.loads(capsys.readouterr().out)["status"] == "executed"
 
 
+def test_batch_execution_and_cli_without_positional_import_id(
+    monkeypatch, capsys, stub
+):
+    url, server = stub(body=[{"id": UUID, "status": "committed"}])
+    result = publisher.execute(None, api_url=url, token=TOKEN, batch_id=UUID)
+    assert result == {
+        "batch_id": UUID,
+        "status": "executed",
+        "approval_state": "executed",
+        "import_ids": [UUID],
+    }
+    assert server.requests[0]["path"] == f"/api/v1/admin/import-batches/{UUID}/commit"
+    assert server.requests[0]["body"] == b"{}"
+
+    monkeypatch.setenv("GEO_API_URL", url)
+    monkeypatch.setenv("GEO_PUBLISH_TOKEN", TOKEN)
+    assert publisher.main(["--batch", UUID]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["batch_id"] == UUID
+    assert output["import_ids"] == [UUID]
+    assert server.requests[1]["path"] == f"/api/v1/admin/import-batches/{UUID}/commit"
+
+
+def test_execute_requires_import_or_batch():
+    with pytest.raises(publisher.PublisherError, match="import_id is required"):
+        publisher.execute(None, api_url="http://127.0.0.1:1", token=TOKEN)
+
+
 def test_main_rejects_bad_uuid(monkeypatch, capsys):
     monkeypatch.setenv("GEO_API_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("GEO_PUBLISH_TOKEN", TOKEN)
