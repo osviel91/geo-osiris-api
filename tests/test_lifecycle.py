@@ -184,7 +184,7 @@ def test_external_feature_warning_and_hard_delete_confirmation() -> None:
 
 def test_layer_disable_enable_empty_delete_and_disposable_cascade() -> None:
     metadata = {"lifecycle": {"disposable": True}}
-    empty = create_layer("lifecycle-empty", metadata=metadata)
+    empty = create_layer("lifecycle-empty")
     assert (
         client.post(
             f"/api/v1/admin/layers/{empty['id']}/disable", headers=HEADERS
@@ -208,7 +208,20 @@ def test_layer_disable_enable_empty_delete_and_disposable_cascade() -> None:
             "DELETE",
             f"/api/v1/admin/layers/{empty['id']}",
             headers=HEADERS,
-            json={"confirmation": "DELETE EMPTY LAYER"},
+            json={"confirmation": "wrong-slug"},
+        ).status_code
+        == 409
+    )
+    assert (
+        client.get(f"/api/v1/admin/layers/{empty['id']}", headers=HEADERS).status_code
+        == 200
+    )
+    assert (
+        client.request(
+            "DELETE",
+            f"/api/v1/admin/layers/{empty['id']}",
+            headers=HEADERS,
+            json={"confirmation": empty["slug"]},
         ).status_code
         == 200
     )
@@ -216,6 +229,16 @@ def test_layer_disable_enable_empty_delete_and_disposable_cascade() -> None:
         client.get(f"/api/v1/admin/layers/{empty['id']}", headers=HEADERS).status_code
         == 404
     )
+    with Session(engine) as session:
+        event = session.scalar(
+            select(LifecycleEvent).where(
+                LifecycleEvent.action == "delete",
+                LifecycleEvent.entity_id == uuid.UUID(empty["id"]),
+            )
+        )
+        assert event is not None
+        assert event.actor == "geo-admin"
+        assert event.resulting_state == {"deleted": True}
 
     populated = create_layer("lifecycle-populated", metadata=metadata)
     create_feature(populated["id"])
@@ -224,7 +247,7 @@ def test_layer_disable_enable_empty_delete_and_disposable_cascade() -> None:
             "DELETE",
             f"/api/v1/admin/layers/{populated['id']}",
             headers=HEADERS,
-            json={"confirmation": "DELETE EMPTY LAYER"},
+            json={"confirmation": populated["slug"]},
         ).status_code
         == 409
     )
@@ -233,6 +256,15 @@ def test_layer_disable_enable_empty_delete_and_disposable_cascade() -> None:
             f"/api/v1/admin/layers/{populated['id']}/disable", headers=HEADERS
         ).status_code
         == 200
+    )
+    assert (
+        client.request(
+            "DELETE",
+            f"/api/v1/admin/layers/{populated['id']}",
+            headers=HEADERS,
+            json={"confirmation": populated["slug"]},
+        ).status_code
+        == 409
     )
     assert (
         client.post(
@@ -274,6 +306,17 @@ def test_source_disable_enable_preserves_data_and_does_not_sync() -> None:
         session.add(source)
         session.commit()
         source_id = str(source.id)
+        layer_id = str(layer.id)
+
+    assert (
+        client.request(
+            "DELETE",
+            f"/api/v1/admin/layers/{layer_id}",
+            headers=HEADERS,
+            json={"confirmation": "lifecycle-source-layer"},
+        ).status_code
+        == 404
+    )
 
     disabled = client.post(
         f"/api/v1/admin/sources/{source_id}/disable", headers=HEADERS
