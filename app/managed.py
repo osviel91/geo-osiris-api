@@ -9,7 +9,16 @@ from sqlalchemy.orm import Session
 from app.freshness import touch_layer_data
 from app.geometry import validate_geometry, validate_properties
 from app.models import Feature, FeatureProvenance, Layer
-from app.schemas import FeaturePatch, FeatureWrite, LayerCreate, LayerUpdate
+from app.schemas import (
+    BatchFeatureStatus,
+    FeaturePatch,
+    FeatureStatusBatchResult,
+    FeatureWrite,
+    LayerCreate,
+    LayerUpdate,
+)
+
+_BATCH_FEATURE_STATUSES = ("draft", "published", "stale")
 
 
 def create_layer(session: Session, payload: LayerCreate) -> Layer:
@@ -143,6 +152,90 @@ def patch_feature(
     session.commit()
     session.refresh(feature)
     return feature
+
+
+def get_feature_status_counts(
+    session: Session,
+    layer_id: uuid.UUID,
+    filter_status: BatchFeatureStatus | None = None,
+) -> dict[str, int]:
+    _managed_layer(session, layer_id)
+    statement = (
+        select(Feature.status, func.count())
+        .where(
+            Feature.layer_id == layer_id,
+            Feature.archived_at.is_(None),
+            Feature.status.in_(_BATCH_FEATURE_STATUSES),
+        )
+        .group_by(Feature.status)
+    )
+    if filter_status is not None:
+        statement = statement.where(Feature.status == filter_status)
+
+    counts = {status: 0 for status in _BATCH_FEATURE_STATUSES}
+    for status, count in session.execute(statement):
+        counts[status] = count
+    return counts
+
+
+def bulk_update_feature_statuses(
+    session: Session,
+    layer_id: uuid.UUID,
+    target_status: BatchFeatureStatus,
+    filter_status: BatchFeatureStatus | None,
+    expected_count: int,
+    actor: str,
+) -> FeatureStatusBatchResult:
+    _managed_layer(session, layer_id)
+    statement = select(Feature).where(
+        Feature.layer_id == layer_id,
+        Feature.archived_at.is_(None),
+        Feature.status.in_(_BATCH_FEATURE_STATUSES),
+    )
+    if filter_status is not None:
+        statement = statement.where(Feature.status == filter_status)
+
+    features = list(session.scalars(statement.order_by(Feature.id).with_for_update()))
+    changed = [feature for feature in features if feature.status != target_status]
+    if len(changed) != expected_count:
+        raise HTTPException(
+            status_code=409,
+            detail="Feature status counts changed since preview; refresh and try again",
+        )
+
+    batch_id = uuid.uuid4() if changed else None
+    changes_public_data = bool(changed) and (
+        target_status == "published"
+        or any(feature.status == "published" for feature in changed)
+    )
+    for feature in changed:
+        previous_status = feature.status
+        feature.status = target_status
+        session.add(
+            FeatureProvenance(
+                feature_id=feature.id,
+                source_type="manual",
+                created_by=actor,
+                metadata_={
+                    "action": "bulk_status_update",
+                    "actor": actor,
+                    "batch_id": str(batch_id),
+                    "previous_status": previous_status,
+                    "target_status": target_status,
+                },
+            )
+        )
+
+    if changes_public_data:
+        touch_layer_data(session, layer_id)
+    session.commit()
+    return FeatureStatusBatchResult(
+        layer_id=layer_id,
+        target_status=target_status,
+        matched_count=len(features),
+        updated_count=len(changed),
+        batch_id=batch_id,
+    )
 
 
 def archive_feature(session: Session, feature_id: uuid.UUID) -> None:

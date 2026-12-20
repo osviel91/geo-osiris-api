@@ -70,8 +70,10 @@ from app.lifecycle import (
     restore_feature,
 )
 from app.managed import (
+    bulk_update_feature_statuses,
     create_feature,
     create_layer,
+    get_feature_status_counts,
     patch_feature,
     update_layer,
 )
@@ -97,6 +99,7 @@ from app.schemas import (
     AgentSourceValidation,
     ApprovalDecision,
     BatchApprovalDecision,
+    BatchFeatureStatus,
     BatchRequest,
     CascadeLayerDelete,
     CompatibilityLayer,
@@ -105,6 +108,9 @@ from app.schemas import (
     ExternalFeatureDelete,
     ExternalSourceSummary,
     FeaturePatch,
+    FeatureStatusBatch,
+    FeatureStatusBatchResult,
+    FeatureStatusCounts,
     FeatureWrite,
     GeoJSONFeatureCollection,
     GeoJSONFeatureCollectionPage,
@@ -317,6 +323,40 @@ def admin_create_feature(
     feature = create_feature(session, layer_id, payload)
     return AdminFeature(
         id=str(feature.id), layer_id=str(feature.layer_id), status=feature.status
+    )
+
+
+@app.get(
+    "/api/v1/admin/layers/{layer_id}/features/status-counts",
+    response_model=FeatureStatusCounts,
+    dependencies=[Depends(require_scope(ADMIN))],
+)
+def admin_feature_status_counts(
+    layer_id: uuid.UUID,
+    status: BatchFeatureStatus | None = Query(default=None),
+    session: Session = Depends(get_session),
+) -> FeatureStatusCounts:
+    return FeatureStatusCounts(**get_feature_status_counts(session, layer_id, status))
+
+
+@app.post(
+    "/api/v1/admin/layers/{layer_id}/features/bulk-status",
+    response_model=FeatureStatusBatchResult,
+    dependencies=[Depends(require_scope(ADMIN))],
+)
+def admin_bulk_update_feature_statuses(
+    layer_id: uuid.UUID,
+    payload: FeatureStatusBatch,
+    actor: str = Depends(require_actor(ADMIN)),
+    session: Session = Depends(get_session),
+) -> FeatureStatusBatchResult:
+    return bulk_update_feature_statuses(
+        session,
+        layer_id,
+        payload.target_status,
+        payload.filter_status,
+        payload.expected_count,
+        actor,
     )
 
 

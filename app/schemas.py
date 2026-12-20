@@ -123,6 +123,29 @@ class FeaturePatch(BaseModel):
     source_record_id: str | None = Field(default=None, max_length=200)
 
 
+BatchFeatureStatus = Literal["draft", "published", "stale"]
+
+
+class FeatureStatusCounts(BaseModel):
+    draft: int
+    published: int
+    stale: int
+
+
+class FeatureStatusBatch(BaseModel):
+    target_status: BatchFeatureStatus
+    filter_status: BatchFeatureStatus | None = None
+    expected_count: int = Field(ge=0)
+
+
+class FeatureStatusBatchResult(BaseModel):
+    layer_id: UUID
+    target_status: BatchFeatureStatus
+    matched_count: int
+    updated_count: int
+    batch_id: UUID | None
+
+
 class AdminLayer(BaseModel):
     id: str
     slug: str
@@ -386,7 +409,7 @@ class FeatureSourceRead(BaseModel):
 
 
 class EmptyLayerDelete(BaseModel):
-    confirmation: Literal["DELETE EMPTY LAYER"]
+    confirmation: str = Field(min_length=1, max_length=100)
 
 
 class CascadeLayerDelete(BaseModel):

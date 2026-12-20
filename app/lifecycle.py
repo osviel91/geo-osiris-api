@@ -333,16 +333,18 @@ def _layer_dependencies(session: Session, layer_id: uuid.UUID) -> dict[str, int]
 def delete_empty_layer(
     session: Session, layer_id: uuid.UUID, actor: str, confirmation: str
 ) -> None:
-    layer = _layer(session, layer_id)
-    if confirmation != "DELETE EMPTY LAYER":
+    layer = session.scalar(select(Layer).where(Layer.id == layer_id).with_for_update())
+    if layer is None:
+        raise HTTPException(status_code=404, detail="Layer not found")
+    if layer.mode != "managed":
+        raise HTTPException(status_code=404, detail="Managed layer not found")
+    if confirmation != layer.slug:
         raise HTTPException(
-            status_code=409, detail="Explicit layer confirmation required"
+            status_code=409, detail="Exact layer slug confirmation required"
         )
     dependencies = _layer_dependencies(session, layer.id)
     if layer.enabled:
         raise HTTPException(status_code=409, detail="Disable layer before deletion")
-    if not _disposable(layer):
-        raise HTTPException(status_code=409, detail="Layer is not marked disposable")
     if any(dependencies.values()):
         raise HTTPException(
             status_code=409,

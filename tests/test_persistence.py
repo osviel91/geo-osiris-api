@@ -719,3 +719,261 @@ def test_patch_invalid_partial_payload_returns_422(monkeypatch) -> None:
         ).status_code
         == 422
     )
+
+
+def test_batch_status_preview_and_update_cover_features_across_pages() -> None:
+    headers = {"Authorization": "Bearer test-token"}
+    layer_id = uuid.uuid4()
+    feature_ids: dict[str, list[uuid.UUID]] = {
+        "draft": [],
+        "published": [],
+        "stale": [],
+        "archived": [],
+    }
+    with Session(engine) as session:
+        layer = Layer(
+            id=layer_id,
+            slug="batch-status-pages",
+            name="Batch status pages",
+            category="TEST",
+            mode="managed",
+            geometry_types=["Point"],
+            style={},
+            metadata_={},
+            revision=4,
+        )
+        session.add(layer)
+        session.flush()
+        statuses = ["draft"] * 52 + ["published"] * 2 + ["stale", "archived"]
+        for index, status in enumerate(statuses):
+            feature_id = uuid.uuid4()
+            feature_ids[status].append(feature_id)
+            session.add(
+                Feature(
+                    id=feature_id,
+                    layer_id=layer_id,
+                    external_id=f"batch-{index}",
+                    geometry=WKTElement("POINT(-3.7038 40.4168)", srid=4326),
+                    properties={},
+                    status=status,
+                    archived_at=datetime.now(UTC) if status == "archived" else None,
+                )
+            )
+        session.commit()
+
+    page = client.get(
+        f"/api/v1/admin/layers/{layer_id}/features?limit=50",
+        headers=headers,
+    )
+    assert page.status_code == 200
+    assert page.json()["next_cursor"] is not None
+
+    counts = client.get(
+        f"/api/v1/admin/layers/{layer_id}/features/status-counts?status=draft",
+        headers=headers,
+    )
+    assert counts.status_code == 200
+    assert counts.json() == {"draft": 52, "published": 0, "stale": 0}
+
+    response = client.post(
+        f"/api/v1/admin/layers/{layer_id}/features/bulk-status",
+        headers=headers,
+        json={
+            "target_status": "published",
+            "filter_status": "draft",
+            "expected_count": 52,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["matched_count"] == 52
+    assert response.json()["updated_count"] == 52
+    batch_id = response.json()["batch_id"]
+    assert batch_id
+
+    with Session(engine) as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(Feature)
+                .where(
+                    Feature.layer_id == layer_id,
+                    Feature.status == "published",
+                    Feature.archived_at.is_(None),
+                )
+            )
+            == 54
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(Feature)
+                .where(
+                    Feature.id == feature_ids["archived"][0],
+                    Feature.status == "archived",
+                )
+            )
+            == 1
+        )
+        layer = session.get(Layer, layer_id)
+        assert layer is not None and layer.revision == 5
+        provenance = list(
+            session.scalars(
+                select(FeatureProvenance).where(
+                    FeatureProvenance.feature_id.in_(feature_ids["draft"])
+                )
+            )
+        )
+        assert len(provenance) == 52
+        assert {record.created_by for record in provenance} == {"geo-admin"}
+        assert {record.metadata_["batch_id"] for record in provenance} == {batch_id}
+
+
+def test_batch_status_preview_excludes_archived_and_detects_stale_count() -> None:
+    headers = {"Authorization": "Bearer test-token"}
+    layer_id = uuid.uuid4()
+    feature_ids = {
+        status: uuid.uuid4() for status in ("draft", "published", "stale", "archived")
+    }
+    with Session(engine) as session:
+        layer = Layer(
+            id=layer_id,
+            slug="batch-status-all",
+            name="Batch status all",
+            category="TEST",
+            mode="managed",
+            geometry_types=["Point"],
+            style={},
+            metadata_={},
+        )
+        session.add(layer)
+        session.flush()
+        for status, feature_id in feature_ids.items():
+            session.add(
+                Feature(
+                    id=feature_id,
+                    layer_id=layer_id,
+                    geometry=WKTElement("POINT(-3.7038 40.4168)", srid=4326),
+                    properties={},
+                    status=status,
+                    archived_at=datetime.now(UTC) if status == "archived" else None,
+                )
+            )
+        session.commit()
+
+    counts = client.get(
+        f"/api/v1/admin/layers/{layer_id}/features/status-counts", headers=headers
+    )
+    assert counts.status_code == 200
+    assert counts.json() == {"draft": 1, "published": 1, "stale": 1}
+
+    endpoint = f"/api/v1/admin/layers/{layer_id}/features/bulk-status"
+    stale_preview = client.post(
+        endpoint,
+        headers=headers,
+        json={"target_status": "draft", "expected_count": 1},
+    )
+    assert stale_preview.status_code == 409
+
+    response = client.post(
+        endpoint,
+        headers=headers,
+        json={"target_status": "draft", "expected_count": 2},
+    )
+    assert response.status_code == 200
+    assert response.json()["matched_count"] == 3
+    assert response.json()["updated_count"] == 2
+    with Session(engine) as session:
+        published = session.get(Feature, feature_ids["published"])
+        stale = session.get(Feature, feature_ids["stale"])
+        assert published is not None and published.status == "draft"
+        assert stale is not None and stale.status == "draft"
+        archived = session.get(Feature, feature_ids["archived"])
+        assert archived is not None and archived.status == "archived"
+        layer = session.get(Layer, layer_id)
+        assert layer is not None and layer.revision == 1
+
+
+def test_batch_status_admin_scope_and_lifecycle_guard(monkeypatch) -> None:
+    headers = {"Authorization": "Bearer test-token"}
+    layer_id, feature = _managed_layer_with_feature(
+        monkeypatch, headers, status="draft"
+    )
+    endpoint = f"/api/v1/admin/layers/{layer_id}/features/bulk-status"
+    counts_endpoint = f"/api/v1/admin/layers/{layer_id}/features/status-counts"
+
+    monkeypatch.setenv("GEO_STAGE_TOKEN", "stage-token")
+    stage_headers = {"Authorization": "Bearer stage-token"}
+    assert client.get(counts_endpoint, headers=stage_headers).status_code == 403
+    assert client.get(counts_endpoint).status_code == 401
+    assert (
+        client.post(
+            endpoint,
+            headers=stage_headers,
+            json={"target_status": "published", "expected_count": 1},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            endpoint,
+            headers=headers,
+            json={"target_status": "archived", "expected_count": 1},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            endpoint,
+            headers=headers,
+            json={
+                "target_status": "published",
+                "filter_status": "archived",
+                "expected_count": 1,
+            },
+        ).status_code
+        == 422
+    )
+    assert _stored(feature["id"])[1] == "draft"
+
+
+def test_batch_status_never_mutates_external_layer() -> None:
+    headers = {"Authorization": "Bearer test-token"}
+    layer_id = uuid.uuid4()
+    feature_id = uuid.uuid4()
+    with Session(engine) as session:
+        layer = Layer(
+            id=layer_id,
+            slug="batch-status-external",
+            name="External layer",
+            category="TEST",
+            mode="external",
+            geometry_types=["Point"],
+            style={},
+            metadata_={},
+        )
+        session.add(layer)
+        session.flush()
+        session.add(
+            Feature(
+                id=feature_id,
+                layer_id=layer_id,
+                geometry=WKTElement("POINT(-3.7038 40.4168)", srid=4326),
+                properties={},
+                status="draft",
+            )
+        )
+        session.commit()
+
+    counts = client.get(
+        f"/api/v1/admin/layers/{layer_id}/features/status-counts", headers=headers
+    )
+    updated = client.post(
+        f"/api/v1/admin/layers/{layer_id}/features/bulk-status",
+        headers=headers,
+        json={"target_status": "published", "expected_count": 1},
+    )
+    assert counts.status_code == 404
+    assert updated.status_code == 404
+    with Session(engine) as session:
+        feature = session.get(Feature, feature_id)
+        assert feature is not None and feature.status == "draft"
